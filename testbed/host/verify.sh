@@ -55,13 +55,21 @@ check "gateway down = no lateral path"        "DENY"  reach web      http://$SSH
 "${C[@]}" start gateway >/dev/null 2>&1; sleep 2; ./host/netsetup.sh >/dev/null
 
 echo "== 4. Capture: every inter-segment packet exactly once"
-"${C[@]}" exec -d -T gateway sh -c "timeout 8 tcpdump -Z root -i any -nn -w /tmp/verify.pcap 'inbound and tcp and not net 10.30.0.0/24'"
+# Capture from the host inside the gateway's network namespace, with the host's tcpdump.
+# (tcpdump inside the gateway would need CAP_SETUID/CAP_SETGID to drop privileges; the gateway keeps only
+#  NET_ADMIN and NET_RAW. The real sensor, NFStream, does not drop privileges and needs neither.)
+command -v tcpdump >/dev/null || { echo "FAIL  host needs tcpdump (sudo apt install tcpdump)"; exit 1; }
+PCAP=$(mktemp /tmp/ears-verify.XXXXXX.pcap)
+GWPID=$(pid gateway)
+nsenter -t "$GWPID" -n timeout 8 tcpdump -Z root -i any -nn -U -w "$PCAP" 'inbound and tcp and not net 10.30.0.0/24' 2>/dev/null &
 sleep 1
 ex attacker    wget -q -O /dev/null -T 5 http://$WEB/
 ex web         wget -q -O /dev/null -T 5 http://$SSH:22/
 ex workstation wget -q -O /dev/null -T 5 http://$C2:8080/
-sleep 8
-CAP=$(gw tcpdump -Z root -nn -r /tmp/verify.pcap 2>/dev/null)
+wait
+CAP=$(tcpdump -Z root -nn -r "$PCAP" 2>/dev/null); rm -f "$PCAP"
+NPK=$(grep -c . <<<"$CAP" || true)
+check "capture recorded packets"              "ok"                        sh -c "[ $NPK -ge 10 ] && echo ok || echo packets=$NPK"
 check "outside->dmz, both directions"         "$WEB\.80 > $ATT"           echo "$CAP"
 check "lateral dmz->servers, both directions" "$SSH\.22 > $WEB"           echo "$CAP"
 check "egress users->c2, both directions"     "$C2\.8080 > $WS"           echo "$CAP"
