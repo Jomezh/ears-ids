@@ -1,0 +1,73 @@
+# EARS-IDS gateway ruleset. @OUT@ @DMZ@ @SRV@ @USR@ @CTL@ @IDS_IP@ @C2_IP@ are filled in by entrypoint.sh.
+# Static rules (segment policy, isolation) never change at runtime.
+# Dynamic blocks live only in the two timeout sets; the kill switch flushes those sets and nothing else.
+flush ruleset
+
+table inet ears {
+  counter blocked_src {}
+  counter blocked_svc {}
+  counter out_to_dmz {}
+  counter out_to_srv {}
+  counter lateral {}
+  counter user_traffic {}
+  counter egress_c2 {}
+  counter replies {}
+  counter egress_denied {}
+  counter fwd_dropped {}
+  counter input_dropped {}
+
+  # Dynamic blocks written by the gateway API. Entries expire by themselves.
+  # A source may sit in any lab segment, so a compromised internal host can be contained too.
+  set dyn_src {
+    type ipv4_addr
+    flags timeout
+  }
+  set dyn_svc {
+    type ipv4_addr . inet_proto . ipv4_addr . inet_service
+    flags timeout
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+
+    # 1. Dynamic blocks first, so they also cut established connections.
+    ip saddr @dyn_src counter name "blocked_src" drop
+    meta l4proto { tcp, udp } ip saddr . meta l4proto . ip daddr . th dport @dyn_svc counter name "blocked_svc" drop
+
+    # 2. Replies to any allowed connection.
+    ct state established,related counter name "replies" accept
+
+    # 3. New connections, by segment.
+    #    outside -> dmz: the public web server
+    iifname "@OUT@" oifname "@DMZ@" ip saddr 10.10.0.0/24 ip daddr 10.20.0.0/24 counter name "out_to_dmz" accept
+    #    outside -> servers: only the published SSH and FTP services
+    iifname "@OUT@" oifname "@SRV@" ip daddr 10.21.0.11 tcp dport 22 counter name "out_to_srv" accept
+    iifname "@OUT@" oifname "@SRV@" ip daddr 10.21.0.12 tcp dport { 21, 21100-21110 } counter name "out_to_srv" accept
+    #    dmz -> servers and users -> servers: the lateral-movement paths (allowed, watched, blockable)
+    iifname "@DMZ@" oifname "@SRV@" ip saddr 10.20.0.0/24 ip daddr 10.21.0.0/24 counter name "lateral" accept
+    iifname "@USR@" oifname "@SRV@" ip saddr 10.22.0.0/24 ip daddr 10.21.0.0/24 counter name "lateral" accept
+    #    users -> dmz: staff using the web app
+    iifname "@USR@" oifname "@DMZ@" ip saddr 10.22.0.0/24 ip daddr 10.20.0.0/24 counter name "user_traffic" accept
+    #    any inner segment -> outside: only to the C2 / internet sink, on web and DNS ports
+    iifname { "@DMZ@", "@SRV@", "@USR@" } oifname "@OUT@" ip daddr @C2_IP@ tcp dport { 80, 443, 8080 } counter name "egress_c2" accept
+    iifname { "@DMZ@", "@SRV@", "@USR@" } oifname "@OUT@" ip daddr @C2_IP@ udp dport 53 counter name "egress_c2" accept
+    #    any other outbound attempt is refused and counted (itself a signal)
+    iifname { "@DMZ@", "@SRV@", "@USR@" } oifname "@OUT@" counter name "egress_denied" drop
+
+    # 4. Everything else (servers or dmz starting connections to users, control network, unknown) is dropped.
+    counter name "fwd_dropped" drop
+  }
+
+  chain input {
+    type filter hook input priority filter; policy drop;
+    iif "lo" accept
+    ct state established,related accept
+    iifname "@CTL@" ip saddr @IDS_IP@ tcp dport 8080 accept          # gateway API, IDS only
+    iifname { "@OUT@", "@DMZ@", "@SRV@", "@USR@" } icmp type echo-request limit rate 10/second accept   # diagnostics
+    counter name "input_dropped" drop
+  }
+
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+}

@@ -1,0 +1,27 @@
+# Network smoke test with tiny busybox images instead of the real attacker, DVWA, SSH and FTP.
+# Every service is a stand-in that only proves routing, capture and blocking:
+#   web  -> HTTP on 80 (with a 5 MB file);  ssh -> HTTP on 22;  ftp -> HTTP on 21;  c2 -> HTTP on 80 and 8080
+#   attacker and workstation also listen on 80, so "denied" checks prove the gateway refused, not that nothing listened
+#   docker compose -f docker-compose.yml -f compose.smoketest.yml up -d
+x-stub: &stub
+  image: busybox:1.36
+x-listen80: &listen80
+  image: busybox:1.36
+  command: ["sh", "-c", "mkdir -p /srv && echo listener > /srv/index.html && exec httpd -f -p 80 -h /srv"]
+
+services:
+  attacker:    {<<: *listen80}
+  benign:      {<<: *stub}
+  workstation: {<<: *listen80}
+  web:
+    <<: *stub
+    command: ["sh", "-c", "mkdir -p /srv && echo hello-from-web > /srv/index.html && head -c 5000000 /dev/urandom > /srv/big.bin && exec httpd -f -p 80 -h /srv"]
+  ssh:
+    <<: *stub
+    command: ["sh", "-c", "mkdir -p /srv && echo ssh-stub > /srv/index.html && exec httpd -f -p 22 -h /srv"]
+  ftp:
+    <<: *stub
+    command: ["sh", "-c", "mkdir -p /srv && echo ftp-stub > /srv/index.html && exec httpd -f -p 21 -h /srv"]
+  c2:
+    <<: *stub
+    command: ["sh", "-c", "mkdir -p /srv && echo c2-ok > /srv/index.html && httpd -p 8080 -h /srv && exec httpd -f -p 80 -h /srv"]

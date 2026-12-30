@@ -1,0 +1,20 @@
+# Flow extraction settings shared by offline PCAP extraction (training) and the live gateway sensor.
+# Any change here changes the extraction hash, and the IDS refuses models trained with a different hash.
+nfstream_version: "6.6.0"         # pin; tested live in the gateway namespace
+
+live:
+  source: any                     # all gateway interfaces...
+  bpf_filter: "inbound and not net 10.30.0.0/24"   # ...but only packets arriving, so each forwarded packet is seen once
+offline:
+  source: <pcap path>
+  bpf_filter: null
+
+idle_timeout: 60                  # seconds (NFS-2023 setting)
+active_timeout: 120               # seconds (NFS-2023 setting)
+accounting_mode: 1                # IP-layer sizes. Link-layer sizes differ between the live "any" capture (16-byte
+                                  # header) and Ethernet PCAPs (14-byte), so mode 0 breaks parity. Tested.
+statistical_analysis: true
+n_dissections: 0                  # no layer-7 dissection
+splt_analysis: 0
+decode_tunnels: true
+# TCP FIN/RST expiry: NFS-2023 "TE" variant; implement as an NFPlugin and apply identically offline and live.

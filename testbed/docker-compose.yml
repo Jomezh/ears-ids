@@ -1,0 +1,160 @@
+# EARS-IDS testbed: one gateway routes between four lab segments.
+#   outside  attacker, benign client, C2 / "internet" sink
+#   dmz      public web server (first foothold)
+#   servers  SSH, FTP (targets of lateral movement)
+#   users    workstation (benign user traffic; simulated implant for C2 scenarios)
+# Every flow between segments crosses the gateway, where it is captured once and can be blocked.
+# Start:   docker compose up -d
+#          sudo ./host/allow-gateway-path.sh && sudo ./host/netsetup.sh && sudo ./host/verify.sh
+name: ears-testbed
+
+x-hardened: &hardened
+  security_opt: ["no-new-privileges:true"]
+  restart: "no"
+
+networks:
+  outside:
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: br-ears-out}
+    ipam: {config: [{subnet: 10.10.0.0/24, gateway: 10.10.0.1}]}
+  dmz:
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: br-ears-dmz}
+    ipam: {config: [{subnet: 10.20.0.0/24, gateway: 10.20.0.1}]}
+  servers:
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: br-ears-srv}
+    ipam: {config: [{subnet: 10.21.0.0/24, gateway: 10.21.0.1}]}
+  users:
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: br-ears-usr}
+    ipam: {config: [{subnet: 10.22.0.0/24, gateway: 10.22.0.1}]}
+  control:            # gateway API, IDS service, dashboard, experiment controller
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: br-ears-ctl}
+    ipam: {config: [{subnet: 10.30.0.0/24, gateway: 10.30.0.1}]}
+  orch:               # experiment controller -> traffic agents only
+    internal: true
+    driver_opts: {com.docker.network.bridge.name: br-ears-orch}
+    ipam: {config: [{subnet: 10.40.0.0/24, gateway: 10.40.0.1}]}
+  ui:                 # dashboard on the host's loopback only, no outbound NAT
+    driver_opts:
+      com.docker.network.bridge.name: br-ears-ui
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+    ipam: {config: [{subnet: 10.50.0.0/24, gateway: 10.50.0.1}]}
+
+services:
+  gateway:
+    <<: *hardened
+    image: ${GATEWAY_IMAGE:-ears/gateway:dev}
+    build: ./gateway
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]     # nftables + packet capture; not privileged
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.send_redirects: "0"
+      net.ipv4.conf.all.rp_filter: "1"
+    environment:
+      GW_OUTSIDE_IP: 10.10.0.2
+      GW_DMZ_IP: 10.20.0.2
+      GW_SERVERS_IP: 10.21.0.2
+      GW_USERS_IP: 10.22.0.2
+      GW_CONTROL_IP: 10.30.0.2
+      IDS_IP: 10.30.0.10
+      C2_IP: 10.10.0.20
+    volumes: ["./gateway/conf:/etc/ears:ro"]
+    entrypoint: ["/bin/sh", "/etc/ears/entrypoint.sh"]
+    command: ["sleep", "infinity"]   # later: sensor + gateway API supervisor
+    networks:
+      outside: {ipv4_address: 10.10.0.2}
+      dmz:     {ipv4_address: 10.20.0.2}
+      servers: {ipv4_address: 10.21.0.2}
+      users:   {ipv4_address: 10.22.0.2}
+      control: {ipv4_address: 10.30.0.2}
+
+  # ---- outside ----
+  attacker:
+    <<: *hardened
+    image: ${ATTACKER_IMAGE:-ears/attacker:dev}
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]                 # raw sockets for nmap SYN scans and hping3; cannot change its own routes
+    command: ["sleep", "infinity"]
+    networks:
+      outside: {ipv4_address: 10.10.0.10}
+      orch:    {ipv4_address: 10.40.0.10}
+
+  benign:
+    <<: *hardened
+    image: ${BENIGN_IMAGE:-ears/benign:dev}
+    cap_drop: [ALL]
+    command: ["sleep", "infinity"]
+    networks:
+      outside: {ipv4_address: 10.10.0.11}
+      orch:    {ipv4_address: 10.40.0.11}
+
+  c2:                                  # attacker-controlled server AND the benign "internet" (update/browse sink)
+    <<: *hardened
+    image: ${C2_IMAGE:-ears/c2:dev}
+    cap_drop: [ALL]
+    networks:
+      outside: {ipv4_address: 10.10.0.20}
+
+  # ---- dmz ----
+  web:
+    <<: *hardened
+    image: ${WEB_IMAGE:-ears/web-dvwa:dev}     # pin DVWA by digest when built
+    networks:
+      dmz: {ipv4_address: 10.20.0.10}
+
+  # ---- servers ----
+  ssh:
+    <<: *hardened
+    image: ${SSH_IMAGE:-ears/ssh:dev}
+    networks:
+      servers: {ipv4_address: 10.21.0.11}
+
+  ftp:
+    <<: *hardened
+    image: ${FTP_IMAGE:-ears/ftp:dev}          # passive mode, data ports 21100-21110
+    networks:
+      servers: {ipv4_address: 10.21.0.12}
+
+  # ---- users ----
+  workstation:
+    <<: *hardened
+    image: ${WORKSTATION_IMAGE:-ears/workstation:dev}
+    cap_drop: [ALL]
+    command: ["sleep", "infinity"]
+    networks:
+      users: {ipv4_address: 10.22.0.20}
+      orch:  {ipv4_address: 10.40.0.20}  # agent channel for benign user traffic and simulated implant jobs
+
+  # ---- control plane (later phases) ----
+  ids:
+    <<: *hardened
+    profiles: [ids]
+    image: ${IDS_IMAGE:-ears/ids:dev}
+    cap_drop: [ALL]
+    networks:
+      control: {ipv4_address: 10.30.0.10}
+
+  controller:
+    <<: *hardened
+    profiles: [ids]
+    image: ${CONTROLLER_IMAGE:-ears/controller:dev}
+    cap_drop: [ALL]
+    networks:
+      control: {ipv4_address: 10.30.0.12}
+      orch:    {ipv4_address: 10.40.0.2}
+
+  dashboard:
+    <<: *hardened
+    profiles: [ids]
+    image: ${DASHBOARD_IMAGE:-ears/dashboard:dev}
+    cap_drop: [ALL]
+    ports: ["127.0.0.1:8501:8501"]
+    networks:
+      control: {ipv4_address: 10.30.0.11}
+      ui:      {ipv4_address: 10.50.0.10}
